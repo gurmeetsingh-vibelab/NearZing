@@ -1,0 +1,19 @@
+# Android / Gradle
+.gradle/
+.gradle-production/
+**/build/
+local.properties
+*.iml
+.idea/
+
+# Signing and credentials
+*.jks
+*.keystore
+keystore.properties
+service-account*.json
+
+# OS / logs
+.DS_Store
+Thumbs.db
+*.log
+*.hprof

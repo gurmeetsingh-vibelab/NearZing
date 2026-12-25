@@ -1,0 +1,225 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn() && (
+        request.auth.token.admin == true ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isBusinessUser() {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.userType == 'BUSINESS';
+    }
+
+    function ownsShop(shopId) {
+      return signedIn() &&
+        shopId is string && shopId.size() > 0 &&
+        exists(/databases/$(database)/documents/shops/$(shopId)) &&
+        get(/databases/$(database)/documents/shops/$(shopId)).data.ownerId == request.auth.uid;
+    }
+
+    // Blocks client privilege-escalation fields (`admin`, `isAdmin`, `role`) and caps profile string lengths.
+    function validUserData(data) {
+      return !('admin' in data) &&
+        !('isAdmin' in data) &&
+        !('role' in data) &&
+        data.userType in ['CUSTOMER', 'BUSINESS'] &&
+        data.get('name', '') is string && data.get('name', '').size() <= 120 &&
+        data.get('phone', '') is string && data.get('phone', '').size() <= 30 &&
+        data.get('email', '') is string && data.get('email', '').size() <= 200;
+    }
+
+    function validShopData(data) {
+      return data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+        data.description is string && data.description.size() <= 2000 &&
+        data.get('businessRegistrationNumber', '') is string &&
+        data.get('businessRegistrationNumber', '').size() <= 40 &&
+        data.address.latitude is number && data.address.latitude >= -90 && data.address.latitude <= 90 &&
+        data.address.longitude is number && data.address.longitude >= -180 && data.address.longitude <= 180 &&
+        !(data.address.latitude == 0 && data.address.longitude == 0);
+    }
+
+    function validProductData(data) {
+      return data.name is string && data.name.size() >= 2 && data.name.size() <= 160 &&
+        data.description is string && data.description.size() <= 2000 &&
+        data.price is number && data.price >= 0 &&
+        data.originalPrice is number && data.originalPrice >= data.price &&
+        data.stockQuantity is int && data.stockQuantity >= 0 &&
+        data.imageUrls is list && data.imageUrls.size() <= 5;
+    }
+
+    // Supports normal offers, flash sales (exact timestamps), and discounted in-store events
+    // (SPECIAL_EVENT allows optional discountPercentage / discountAmount >= 0).
+    function validPromotionData(data) {
+      return data.title is string && data.title.size() >= 3 && data.title.size() <= 100 &&
+        data.description is string && data.description.size() <= 500 &&
+        data.offerType in [
+          'DISCOUNT', 'BULK_SALE', 'SPECIAL_EVENT', 'CLEARANCE', 'SEASONAL',
+          'SALE', 'FLASH_SALE', 'PRODUCT_DEAL', 'RESTAURANT_SPECIAL'
+        ] &&
+        data.discountPercentage is number && data.discountPercentage >= 0 && data.discountPercentage <= 100 &&
+        data.discountAmount is number && data.discountAmount >= 0 &&
+        data.minimumPurchase is number && data.minimumPurchase >= 0 &&
+        data.productIds is list && data.productIds.size() <= 100 &&
+        (!('imageUrls' in data) || (data.imageUrls is list && data.imageUrls.size() <= 5)) &&
+        data.startDate is number && data.endDate is number && data.startDate < data.endDate;
+    }
+
+    function validEventData(data) {
+      return data.title is string && data.title.size() >= 2 && data.title.size() <= 120 &&
+        data.get('description', '') is string && data.get('description', '').size() <= 1000 &&
+        (!('imageUrls' in data) || (data.imageUrls is list && data.imageUrls.size() <= 5)) &&
+        data.startDate is number && data.endDate is number && data.startDate <= data.endDate;
+    }
+
+    function validAddressData(data) {
+      return data.userId == request.auth.uid &&
+        data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+        data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
+        data.get('formattedAddress', '') is string && data.get('formattedAddress', '').size() <= 300 &&
+        data.get('street', '') is string && data.get('street', '').size() <= 200 &&
+        data.get('city', '') is string && data.get('city', '').size() <= 100;
+    }
+
+    function validBookmarkData(data) {
+      return data.customerId == request.auth.uid &&
+        data.keys().size() <= 10 &&
+        data.bookmarkType in ['SHOP', 'OFFER', 'EVENT'] &&
+        data.get('shopId', '') is string && data.get('shopId', '').size() <= 128 &&
+        data.get('targetId', '') is string && data.get('targetId', '').size() <= 128 &&
+        ((data.shopId is string && data.shopId.size() > 0) ||
+          (data.offerId is string && data.offerId.size() > 0) ||
+          (data.eventId is string && data.eventId.size() > 0));
+    }
+
+    function publicShop() {
+      return resource.data.active == true &&
+        resource.data.get('verificationStatus', 'PENDING') == 'VERIFIED';
+    }
+
+    // Admin registry is strictly read-only for the authenticated user's own doc.
+    // Admin privileges can only be granted via Firebase Console or Admin SDK.
+    match /admins/{adminId} {
+      allow get: if signedIn() && request.auth.uid == adminId;
+      allow list, create, update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow create: if signedIn() && request.auth.uid == userId &&
+        request.resource.data.id == userId &&
+        validUserData(request.resource.data);
+      // Strict PII isolation: only the signed-in owner or an admin can read a user profile.
+      allow read: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow update: if signedIn() && request.auth.uid == userId &&
+        resource != null &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.userType == resource.data.userType &&
+        validUserData(request.resource.data);
+      allow delete: if (signedIn() && request.auth.uid == userId) || isAdmin();
+    }
+
+    match /shops/{shopId} {
+      allow read: if resource == null || publicShop() ||
+        (signedIn() && resource.data.ownerId == request.auth.uid) || isAdmin();
+      allow create: if isBusinessUser() &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.resource.data.verificationStatus == 'PENDING' &&
+        request.resource.data.get('verificationNote', '') == '' &&
+        request.resource.data.rating == 0 && request.resource.data.reviewCount == 0 &&
+        validShopData(request.resource.data);
+      allow update: if (signedIn() && resource != null && resource.data.ownerId == request.auth.uid &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.get('verificationStatus', 'PENDING') ==
+          resource.data.get('verificationStatus', 'PENDING') &&
+        request.resource.data.get('verificationNote', '') ==
+          resource.data.get('verificationNote', '') &&
+        ((request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['active', 'updatedAt']) && request.resource.data.active == false) ||
+          (request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['businessRegistrationNumber', 'verificationSubmittedAt', 'updatedAt']) &&
+            request.resource.data.businessRegistrationNumber is string &&
+            request.resource.data.businessRegistrationNumber.size() <= 40 &&
+            request.resource.data.verificationSubmittedAt is number) ||
+          (request.resource.data.rating == resource.data.rating &&
+            request.resource.data.reviewCount == resource.data.reviewCount &&
+            validShopData(request.resource.data)))) || isAdmin();
+      allow delete: if (signedIn() && resource != null && resource.data.ownerId == request.auth.uid) || isAdmin();
+    }
+
+    match /products/{productId} {
+      allow read: if resource == null || resource.data.available == true || ownsShop(resource.data.shopId) || isAdmin();
+      allow create: if ownsShop(request.resource.data.shopId) &&
+        request.resource.data.rating == 0 && request.resource.data.reviewCount == 0 &&
+        validProductData(request.resource.data);
+      allow update: if (ownsShop(resource.data.shopId) &&
+        request.resource.data.shopId == resource.data.shopId &&
+        ((request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['available', 'updatedAt']) && request.resource.data.available == false) ||
+          (request.resource.data.rating == resource.data.rating &&
+            request.resource.data.reviewCount == resource.data.reviewCount &&
+            validProductData(request.resource.data)))) || isAdmin();
+      allow delete: if ownsShop(resource.data.shopId) || isAdmin();
+    }
+
+    // Offers are the canonical promotion records: offers, flash sales, specials and discounted events.
+    match /offers/{offerId} {
+      allow read: if resource == null || resource.data.active == true || ownsShop(resource.data.shopId) || isAdmin();
+      allow create: if ownsShop(request.resource.data.shopId) &&
+        request.resource.data.featured == false && validPromotionData(request.resource.data);
+      allow update: if (ownsShop(resource.data.shopId) &&
+        request.resource.data.shopId == resource.data.shopId &&
+        request.resource.data.get('featured', false) == resource.data.get('featured', false) &&
+        ((request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['active', 'updatedAt']) && request.resource.data.active is bool) ||
+          validPromotionData(request.resource.data))) || isAdmin();
+      allow delete: if ownsShop(resource.data.shopId) || isAdmin();
+    }
+
+    // Legacy read/write support while existing events are migrated into offers.
+    match /events/{eventId} {
+      allow read: if resource == null || resource.data.active == true || ownsShop(resource.data.shopId) || isAdmin();
+      allow create: if ownsShop(request.resource.data.shopId) && validEventData(request.resource.data);
+      allow update: if (ownsShop(resource.data.shopId) &&
+        request.resource.data.shopId == resource.data.shopId &&
+        ((request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['active', 'updatedAt']) && request.resource.data.active == false) ||
+          validEventData(request.resource.data))) || isAdmin();
+      allow delete: if ownsShop(resource.data.shopId) || isAdmin();
+    }
+
+    match /bookmarks/{bookmarkId} {
+      allow create: if signedIn() && validBookmarkData(request.resource.data);
+      allow read: if signedIn() && (resource == null || resource.data.customerId == request.auth.uid);
+      allow delete: if signedIn() && resource != null && resource.data.customerId == request.auth.uid;
+      allow update: if signedIn() && resource != null &&
+        resource.data.customerId == request.auth.uid &&
+        request.resource.data.customerId == resource.data.customerId &&
+        validBookmarkData(request.resource.data);
+    }
+
+    match /addresses/{addressId} {
+      allow create: if signedIn() && validAddressData(request.resource.data);
+      allow read: if signedIn() && (resource == null || resource.data.userId == request.auth.uid);
+      allow delete: if signedIn() && resource != null && resource.data.userId == request.auth.uid;
+      allow update: if signedIn() && resource != null &&
+        resource.data.userId == request.auth.uid &&
+        request.resource.data.userId == resource.data.userId &&
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isDefault', 'updatedAt']) ||
+          validAddressData(request.resource.data));
+    }
+
+    match /ratings/{ratingId} {
+      allow read: if true;
+      // Reviews are not part of the launch scope. Keep historical data readable but
+      // prevent unmoderated client writes until a complete review system is shipped.
+      allow create, update, delete: if isAdmin();
+    }
+  }
+}
